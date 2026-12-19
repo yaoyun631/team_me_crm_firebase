@@ -44549,3 +44549,12 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", "5000") or 5000)
     print("Routes:", app.url_map)
     app.run(host="0.0.0.0", port=port, debug=True)
+
+# API 錯誤回傳 JSON 方便排錯（2026-12-19）
+@app.errorhandler(500)
+def _mashu_api_500(e):
+    if request.path.startswith("/api/"):
+        import traceback
+        app.logger.exception("API 500")
+        return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()[-2000:]}), 500
+    return e
