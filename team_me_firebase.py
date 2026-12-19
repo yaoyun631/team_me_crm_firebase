@@ -242,8 +242,10 @@ app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
 
 
 # ========= LINE Webhook / 分類設定 =========
-LINE_CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "").strip()
-LINE_CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
+# 2026-12-19 改版：優先讀環境變數；fallback 為舊寫死值，請在 Render 設定環境變數後刪除 fallback 並輪換金鑰。
+LINE_CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "").strip() or os.environ.get("LINE_CHANNEL_SECRET", "").strip()
+# 2026-12-19 改版：優先讀環境變數；fallback 為舊寫死值，請在 Render 設定環境變數後刪除 fallback 並輪換金鑰。
+LINE_CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip() or os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
 
 DEFAULT_LABEL_OPTIONS = [
     "開發紀錄",
@@ -44025,6 +44027,523 @@ try:
     print('✅ PRIM/愛屋 CSV 兼容匯入已載入：物件快搜共用 properties')
 except Exception as _prim_error:
     print('⚠️ PRIM CSV 兼容層載入失敗：', _prim_error)
+
+
+# =============================================================================
+# Team M.E 麻糬串接 Patch v20261219_MASHU
+# 1) 每日物件/開發物件由麻糬 API 更新：POST /api/developments/import、
+#    POST /api/daily-new/import（header X-Import-Token，環境變數
+#    MASHU_IMPORT_TOKEN 驗證；未設定環境變數時一律拒絕，避免裸奔）。
+# 2) LINE 實用化：#客需 一句話建檔、物件編號查詢、#回報 開發快速回報、
+#    #今日 總覽。掛最外層攔截，不改舊邏輯；未命中交回原流程。
+# 3) LINE 上傳 .zip 自動解壓取 CSV 匯入 Firebase（.csv 沿用原流程）。
+# 4) 每日新物件頁顯示最後更新時間與來源（麻糬 API），不再只看掃描狀態。
+# =============================================================================
+
+import io as _mashu_io
+import zipfile as _mashu_zipfile
+
+MASHU_IMPORT_TOKEN = os.environ.get("MASHU_IMPORT_TOKEN", "").strip()
+_MASHU_PREVIOUS_PROCESSOR = process_line_message_event
+_MASHU_PREVIOUS_DAILY_NEW_VIEW = app.view_functions.get("daily_new_properties")
+
+_MASHU_FIELD_ALIASES = {
+    "obj_no": ("obj_no", "case_no", "source_case_no", "物件編號", "編號"),
+    "title": ("title", "name_title", "標題", "物件名稱", "案名"),
+    "address": ("address", "地址", "刊登地址"),
+    "actual_address": ("actual_address", "real_address", "實際地址", "最有可能地址"),
+    "owner": ("owner", "owner_name", "屋主", "屋主姓名", "聯絡人"),
+    "phone": ("phone", "tel", "電話", "屋主電話", "聯絡電話"),
+    "price": ("price", "total_price", "總價", "價格", "租金"),
+    "ping": ("ping", "area_ping", "坪數", "建坪", "總坪"),
+    "layout": ("layout", "格局", "房廳衛"),
+    "url": ("url", "link", "刊登連結", "連結", "網址"),
+    "company_taken": ("company_taken", "company_status", "公司是否承接", "公司承接"),
+    "source": ("source", "來源", "平台"),
+    "date": ("date", "listed_date", "上架日期", "日期"),
+    "note": ("note", "備註", "賣點", "說明"),
+    "area": ("area", "區域", "行政區"),
+    "property_type": ("property_type", "類型", "現況類型"),
+}
+
+
+def _mashu_pick(item, field):
+    for key in _MASHU_FIELD_ALIASES[field]:
+        value = item.get(key)
+        if value is not None and str(value).strip() != "":
+            return value
+    return ""
+
+
+def _mashu_normalize_item(item):
+    if not isinstance(item, dict):
+        return None
+    data = {field: _mashu_pick(item, field) for field in _MASHU_FIELD_ALIASES}
+    for field in ("obj_no", "title", "address", "actual_address", "owner", "phone",
+                  "layout", "url", "source", "date", "note", "area", "property_type"):
+        data[field] = str(data[field] or "").strip()
+    if not (data["title"] or data["address"] or data["url"] or data["obj_no"]):
+        return None
+    if not data["date"]:
+        data["date"] = now_taipei().strftime("%Y-%m-%d")
+    if not data["source"]:
+        data["source"] = "麻糬每日更新"
+    return data
+
+
+def _mashu_dedupe_key(data):
+    if data["url"]:
+        return "url:" + data["url"].strip().lower()
+    return "obj:" + "|".join([data["obj_no"], data["address"] or data["actual_address"]]).strip().lower()
+
+
+def _mashu_import_items(items, collection_name, kind):
+    """寫入 Firestore，去重依 url 或 obj_no+address（deterministic doc id）。
+    回傳 (created, updated, skipped)。"""
+    created = updated = skipped = 0
+    seen_keys = set()
+    now_iso = now_taipei().isoformat()
+    for raw in items:
+        data = _mashu_normalize_item(raw)
+        if data is None:
+            skipped += 1
+            continue
+        key = _mashu_dedupe_key(data)
+        if key in seen_keys:
+            skipped += 1
+            continue
+        seen_keys.add(key)
+        doc_id = "mashu_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:24]
+        ref = db.collection(collection_name).document(doc_id)
+        try:
+            exists = ref.get().exists
+        except Exception:
+            exists = False
+        payload = dict(data)
+        payload.update({
+            "dedupe_key": key,
+            "import_source": "麻糬 API",
+            "updated_at": now_iso,
+            "updated_by_name": "麻糬",
+        })
+        if kind == "development":
+            payload.update({
+                "name": data["owner"] or data["title"] or "未填姓名",
+                "stage": "待聯繫",
+                "current_stage": "待聯繫",
+                "record_date": data["date"],
+                "labels": ["麻糬每日更新", "開發紀錄"],
+                "note": "；".join(x for x in [
+                    data["title"],
+                    ("實際地址：" + data["actual_address"]) if data["actual_address"] else "",
+                    ("公司承接：" + str(data["company_taken"])) if data["company_taken"] != "" else "",
+                    data["note"],
+                ] if x),
+            })
+        else:
+            payload.update({
+                "created_date": data["date"],
+                "source_platform": data["source"],
+                "labels": ["麻糬每日更新"],
+            })
+        if not exists:
+            payload["created_at"] = now_iso
+        ref.set(payload, merge=True)
+        if exists:
+            updated += 1
+        else:
+            created += 1
+    try:
+        db.collection("mashu_import_meta").document(kind).set({
+            "last_import_at": now_iso,
+            "source": "麻糬 API",
+            "created": created, "updated": updated, "skipped": skipped,
+        }, merge=True)
+    except Exception:
+        app.logger.exception("麻糬匯入 meta 寫入失敗")
+    return created, updated, skipped
+
+
+def _mashu_check_token():
+    if not MASHU_IMPORT_TOKEN:
+        return False, ({"ok": False, "error": "伺服器尚未設定 MASHU_IMPORT_TOKEN 環境變數"}, 503)
+    given = (request.headers.get("X-Import-Token") or "").strip()
+    if not given or not hmac.compare_digest(given, MASHU_IMPORT_TOKEN):
+        return False, ({"ok": False, "error": "X-Import-Token 不正確"}, 401)
+    return True, None
+
+
+def _mashu_import_view(collection_name, kind):
+    ok, error = _mashu_check_token()
+    if not ok:
+        body, status = error
+        return jsonify(body), status
+    payload = request.get_json(silent=True)
+    if isinstance(payload, dict):
+        items = payload.get("items") or payload.get("data") or []
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        items = []
+    if not isinstance(items, list) or not items:
+        return jsonify({"ok": False, "error": "請傳 JSON 陣列，或 {\"items\": [...]}"}), 400
+    try:
+        created, updated, skipped = _mashu_import_items(items, collection_name, kind)
+    except Exception as exc:
+        app.logger.exception("麻糬 API 匯入失敗")
+        return jsonify({"ok": False, "error": str(exc)}), 500
+    return jsonify({
+        "ok": True, "collection": collection_name,
+        "created": created, "updated": updated, "skipped": skipped,
+        "total": len(items), "imported_at": now_taipei().isoformat(),
+    })
+
+
+@app.route("/api/developments/import", methods=["POST"])
+def mashu_developments_import():
+    return _mashu_import_view("developments", "development")
+
+
+@app.route("/api/daily-new/import", methods=["POST"])
+def mashu_daily_new_import():
+    return _mashu_import_view("daily_new", "daily_new")
+
+
+def _mashu_last_import_text():
+    try:
+        snap = db.collection("mashu_import_meta").document("daily_new").get()
+        meta = snap.to_dict() or {} if snap.exists else {}
+    except Exception:
+        meta = {}
+    if meta.get("last_import_at"):
+        return "最後更新：%s（來源：麻糬 API，新增 %s／更新 %s 筆）" % (
+            str(meta["last_import_at"])[:16].replace("T", " "),
+            meta.get("created", 0), meta.get("updated", 0))
+    return "最後更新：尚未由麻糬 API 更新（設定 MASHU_IMPORT_TOKEN 後，每日物件由麻糬這邊更新）"
+
+
+@login_required
+def daily_new_properties_mashu():
+    date_text = (request.args.get("date") or now_taipei().strftime("%Y-%m-%d")).strip()
+    items = []
+    try:
+        for doc in db.collection("daily_new").where("created_date", "==", date_text).stream():
+            items.append(doc.to_dict() or {})
+    except Exception:
+        app.logger.exception("讀取 daily_new 失敗")
+    banner = ('<div style="background:#fff7ed;border:1px solid #fdba74;border-radius:10px;'
+              'padding:10px 14px;margin:12px 0;font-size:14px;">每日新物件由麻糬更新｜%s</div>'
+              % _mashu_last_import_text())
+    if items:
+        items.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
+        rows = []
+        for it in items:
+            title = it.get("title") or it.get("address") or "未命名物件"
+            link = ('<a href="%s" target="_blank" rel="noopener">%s</a>' % (it["url"], title)) if it.get("url") else title
+            taken = it.get("company_taken")
+            taken_text = "" if taken in ("", None) else ("｜公司承接：%s" % taken)
+            rows.append(
+                "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s%s</td></tr>" % (
+                    link, it.get("actual_address") or it.get("address") or "-",
+                    it.get("price") or "-", it.get("ping") or "-",
+                    it.get("source") or "-", taken_text))
+        html = ("<html><head><meta charset='utf-8'><title>每日新物件</title></head><body>"
+                "<h2>每日新物件（%s，共 %d 筆）</h2>%s"
+                "<table border='1' cellspacing='0' cellpadding='6'>"
+                "<tr><th>標題</th><th>地址</th><th>價格</th><th>坪數</th><th>來源</th></tr>%s"
+                "</table><p><a href='/'>回首頁</a></p></body></html>"
+                % (date_text, len(items), banner, "".join(rows)))
+        return html
+    if _MASHU_PREVIOUS_DAILY_NEW_VIEW is not None:
+        result = _MASHU_PREVIOUS_DAILY_NEW_VIEW()
+        try:
+            body = result.get_data(as_text=True) if hasattr(result, "get_data") else str(result)
+            if "</body>" in body:
+                body = body.replace("</body>", banner + "</body>", 1)
+                if hasattr(result, "set_data"):
+                    result.set_data(body.encode("utf-8"))
+                    return result
+            return body
+        except Exception:
+            return result
+    return "<html><body><h2>每日新物件</h2>%s</body></html>" % banner
+
+
+app.view_functions["daily_new_properties"] = daily_new_properties_mashu
+
+
+_MASHU_AREAS = ("沙鹿", "清水", "梧棲", "龍井", "大甲", "后里", "豐原", "南屯", "北屯",
+                "西屯", "大雅", "神岡", "東勢", "太平", "大里", "烏日", "潭子")
+
+
+def _mashu_line_buyer(text, event):
+    body = re.sub(r"^#客需\s*", "", text).strip()
+    phone_match = re.search(r"09\d{2}[-\s]?\d{3}[-\s]?\d{3}", body)
+    phone = re.sub(r"[-\s]", "", phone_match.group(0)) if phone_match else ""
+    tokens = [t for t in re.split(r"\s+", body) if t]
+    name = ""
+    for token in tokens:
+        if re.fullmatch(r"[\u4e00-\u9fff]{1,4}(先生|小姐|太太|女士)?", token) and not any(a in token for a in _MASHU_AREAS):
+            name = token
+            break
+    areas = [a for a in _MASHU_AREAS if a in body]
+    room_match = re.search(r"([1-9一二三四五六七八九])\s*房", body)
+    budget_match = re.search(r"(\d+(?:\.\d+)?)\s*萬", body)
+    rent_match = re.search(r"(?:月租|租金)?\s*(\d{4,6})\s*(?:元|/月)", body)
+    is_rent = ("租" in body and "買" not in body) or bool(rent_match)
+    car_need = "要車位" if re.search(r"車位|平車|平面車位", body) else ""
+    type_match = re.search(r"(透天|大樓|華廈|公寓|套房|店面|土地|別墅|廠房)", body)
+    missing = []
+    if not name:
+        missing.append("姓名")
+    if not phone:
+        missing.append("電話（09 開頭 10 碼）")
+    if missing:
+        return {"handled": True, "ok": False, "reply_text":
+                "客需還沒建檔，缺：" + "、".join(missing) +
+                "\n範例：#客需 王小姐 0912345678 沙鹿三房 1200萬內 要車位"}
+    payload = {
+        "name": name, "phone": phone, "source": "LINE 一句話建檔",
+        "intent_type": "rent" if is_rent else "buy", "stage": "接觸",
+        "preferred_areas": "、".join(areas),
+        "property_type": type_match.group(1) if type_match else "",
+        "room_range": (room_match.group(1) + "房") if room_match else "",
+        "car_need": car_need, "labels": ["LINE紀錄"],
+        "updated_at": now_taipei().isoformat(),
+        "updated_by_id": "line_bot", "updated_by_name": "LINE Bot",
+        "note": body,
+    }
+    if is_rent:
+        payload["rent_max"] = rent_match.group(1) if rent_match else (budget_match.group(1) + "萬" if budget_match else "")
+    else:
+        payload["budget_max"] = (budget_match.group(1) + "萬") if budget_match else ""
+    matches = []
+    try:
+        matches = list(db.collection("buyers").where("phone", "==", phone).limit(2).stream())
+    except Exception:
+        matches = []
+    if len(matches) == 1:
+        ref = db.collection("buyers").document(matches[0].id)
+        ref.set(payload, merge=True)
+        action = "已更新既有客需"
+    else:
+        payload["created_at"] = now_taipei().isoformat()
+        ref = db.collection("buyers").document()
+        ref.set(payload)
+        action = "已建檔客需"
+    summary = "、".join(x for x in [
+        payload["preferred_areas"], payload["room_range"],
+        ("預算 " + str(payload.get("budget_max") or payload.get("rent_max") or "")) if (payload.get("budget_max") or payload.get("rent_max")) else "",
+        car_need] if x)
+    return {"handled": True, "ok": True, "reply_text":
+            "%s：%s（%s）%s" % (action, name, "租" if is_rent else "買", ("｜" + summary) if summary else ""),
+            "target_type": "buyer", "target_id": ref.id, "parsed_tag": "客需一句話建檔"}
+
+
+def _mashu_line_obj_lookup(code):
+    code = code.strip().upper()
+    found = []
+    for collection_name, fields in (("properties", ("source_case_no", "obj_no")),
+                                    ("developments", ("obj_no",)),
+                                    ("daily_new", ("obj_no",))):
+        for field in fields:
+            try:
+                for doc in db.collection(collection_name).where(field, "==", code).limit(3).stream():
+                    found.append((collection_name, doc.to_dict() or {}))
+            except Exception:
+                continue
+        if found:
+            break
+    if not found:
+        return {"handled": True, "ok": False, "reply_text":
+                "查不到編號 %s。物件庫可能還沒匯入這筆，先傳 CSV/ZIP 到 LINE 更新，或確認編號。" % code}
+    lines = ["物件 %s" % code]
+    for _collection, data in found[:3]:
+        lines.append("標題：%s" % (data.get("title") or data.get("name") or "-"))
+        lines.append("地址：%s" % (data.get("actual_address") or data.get("address") or "-"))
+        price = data.get("price") or data.get("price_wan") or data.get("rent_price")
+        if price:
+            lines.append("價格：%s" % price)
+        if data.get("company_taken") not in ("", None):
+            lines.append("公司承接：%s" % data.get("company_taken"))
+        if data.get("url"):
+            lines.append("連結：%s" % data["url"])
+        lines.append("---")
+    return {"handled": True, "ok": True, "reply_text": "\n".join(lines)[:5000],
+            "parsed_tag": "物件編號查詢"}
+
+
+def _mashu_line_report(text, event):
+    body = re.sub(r"^#回報\s*", "", text).strip()
+    parts = body.split(None, 1)
+    if len(parts) < 2:
+        return {"handled": True, "ok": False, "reply_text":
+                "格式：#回報 名稱或社區 結果\n例：#回報 國聚之璟 謝絕仲介／沒接／約拜訪"}
+    keyword, result_text = parts[0], parts[1].strip()
+    matches = []
+    try:
+        for doc in db.collection("developments").stream():
+            data = doc.to_dict() or {}
+            haystack = " ".join(str(data.get(k) or "") for k in ("name", "title", "address", "actual_address", "note"))
+            if keyword in haystack:
+                matches.append((doc, data))
+            if len(matches) >= 6:
+                break
+    except Exception:
+        app.logger.exception("開發回報查詢失敗")
+    if not matches:
+        return {"handled": True, "ok": False, "reply_text":
+                "找不到開發物件「%s」，確認名稱，或先用 #新增開發 建檔。" % keyword}
+    if len(matches) > 1:
+        preview = "\n".join("- %s %s" % (d.get("name") or d.get("title") or "", d.get("address") or "")
+                             for _doc, d in matches[:5])
+        return {"handled": True, "ok": False, "reply_text":
+                "找到多筆，請加社區或路段再回報：\n" + preview}
+    doc, data = matches[0]
+    stage = data.get("stage") or "待聯繫"
+    if re.search(r"謝絕|拒絕|勿擾", result_text):
+        stage = "謝絕仲介"
+    elif re.search(r"沒接|未接|關機|忙線", result_text):
+        stage = "未接通"
+    elif re.search(r"約|拜訪|見面", result_text):
+        stage = "已約拜訪"
+    elif re.search(r"已承接|已委託|撞件", result_text):
+        stage = "公司已承接"
+    now_iso = now_taipei().isoformat()
+    db.collection("developments").document(doc.id).set({
+        "stage": stage, "current_stage": stage,
+        "last_report": result_text, "last_report_at": now_iso,
+        "updated_at": now_iso, "updated_by_name": "LINE Bot",
+    }, merge=True)
+    try:
+        db.collection("development_followups").add({
+            "development_id": doc.id, "content": "LINE 回報：" + result_text,
+            "channel": "LINE", "created_at": now_iso,
+            "created_by_name": get_line_sender_display_name(event) or "LINE Bot",
+        })
+    except Exception:
+        pass
+    return {"handled": True, "ok": True, "reply_text":
+            "已回報：%s → %s（%s）" % (data.get("name") or data.get("title") or keyword, result_text, stage),
+            "target_type": "development", "target_id": doc.id, "parsed_tag": "開發快速回報"}
+
+
+def _mashu_line_today(event):
+    today = now_taipei().strftime("%Y-%m-%d")
+    lines = ["【今日總覽 %s】" % today]
+    try:
+        events = fetch_calendar_events(today)
+    except Exception:
+        events = []
+    lines.append("\n■ 今日行程（%d）" % len(events))
+    for ev in events[:8]:
+        lines.append("- %s %s" % (ev.get("start_time") or ev.get("time") or "", ev.get("title") or ""))
+    todos = []
+    try:
+        for doc in db.collection(LINE_TODO_COLLECTION).where("todo_date", "==", today).stream():
+            data = doc.to_dict() or {}
+            if data.get("status", "open") == "open":
+                todos.append(data)
+    except Exception:
+        pass
+    lines.append("\n■ 今日待辦（%d）" % len(todos))
+    for todo in todos[:8]:
+        lines.append("- %s" % (todo.get("title") or ""))
+    pending = []
+    try:
+        for doc in db.collection("developments").stream():
+            data = doc.to_dict() or {}
+            if (data.get("stage") or "待聯繫") in ("待聯繫", "未接通"):
+                pending.append(data)
+            if len(pending) >= 50:
+                break
+    except Exception:
+        pass
+    lines.append("\n■ 開發待聯絡（%d）" % len(pending))
+    for data in pending[:8]:
+        lines.append("- %s %s %s" % (data.get("name") or data.get("title") or "",
+                                      data.get("phone") or "", data.get("address") or ""))
+    lines.append("\n" + _mashu_last_import_text())
+    return {"handled": True, "ok": True, "reply_text": "\n".join(lines)[:5000],
+            "parsed_tag": "今日總覽"}
+
+
+def _mashu_line_zip_csv(event):
+    msg = (event or {}).get("message") or {}
+    if msg.get("type") != "file":
+        return None
+    filename = str(msg.get("fileName") or msg.get("filename") or "").strip()
+    if not filename.lower().endswith(".zip"):
+        return None
+    try:
+        content = _line_download_message_content(msg.get("id", ""))
+        archive = _mashu_zipfile.ZipFile(_mashu_io.BytesIO(content))
+        csv_names = [n for n in archive.namelist()
+                     if n.lower().endswith(".csv") and not n.startswith("__MACOSX")]
+        if not csv_names:
+            return {"handled": True, "ok": False,
+                    "reply_text": "ZIP 裡找不到 CSV 檔，沒有更新。", "parsed_tag": "ZIP更新物件"}
+        summaries = []
+        for csv_name in csv_names:
+            result = _property_csv_import_bytes(archive.read(csv_name), csv_name, line_event=event)
+            try:
+                _property_import_auto_cleanup_keep_latest(
+                    deal_type=result.get("deal_type", ""), import_result=result,
+                    source_label="csv_import")
+            except Exception:
+                pass
+            label = "出租" if result.get("deal_type") == "rent" else "出售"
+            summaries.append("%s：成功 %s 筆、略過 %s 筆" % (
+                label, result.get("imported_count"), result.get("skipped_count")))
+        return {"handled": True, "ok": True,
+                "reply_text": "已用 ZIP 更新物件庫\n" + "\n".join(summaries),
+                "parsed_tag": "ZIP更新物件"}
+    except Exception as exc:
+        app.logger.exception("LINE ZIP CSV 匯入失敗")
+        return {"handled": True, "ok": False,
+                "reply_text": "ZIP 更新失敗：%s" % exc, "parsed_tag": "ZIP更新物件"}
+
+
+def process_line_message_event(event):
+    message = (event or {}).get("message") or {}
+    text_probe = str(message.get("text") or "").strip().replace("＃", "#")
+    is_mashu_cmd = (
+        (message.get("type") == "file" and str(message.get("fileName") or "").lower().endswith(".zip"))
+        or (text_probe.startswith("#客需") and not text_probe.startswith("#新增客需"))
+        or text_probe.startswith("#回報")
+        or text_probe == "#今日"
+        or bool(re.fullmatch(r"(?:#查\s*)?([SRP]\d{6,})", text_probe, flags=re.IGNORECASE))
+    )
+    if not is_mashu_cmd:
+        return _MASHU_PREVIOUS_PROCESSOR(event)
+    try:
+        allowed, reason, _cfg = line_access_gate(event)
+        if not allowed:
+            return {"handled": True, "ok": False, "reply_text": str(reason)}
+    except Exception:
+        pass
+    try:
+        if message.get("type") == "file":
+            result = _mashu_line_zip_csv(event)
+        elif text_probe.startswith("#客需"):
+            result = _mashu_line_buyer(text_probe, event)
+        elif text_probe.startswith("#回報"):
+            result = _mashu_line_report(text_probe, event)
+        elif text_probe == "#今日":
+            result = _mashu_line_today(event)
+        else:
+            code_match = re.fullmatch(r"(?:#查\s*)?([SRP]\d{6,})", text_probe, flags=re.IGNORECASE)
+            result = _mashu_line_obj_lookup(code_match.group(1))
+    except Exception as exc:
+        app.logger.exception("麻糬 LINE patch 處理失敗")
+        result = {"handled": True, "ok": False, "reply_text": "處理失敗：%s" % exc}
+    if result is not None and result.get("handled"):
+        return result
+    return _MASHU_PREVIOUS_PROCESSOR(event)
+
+
+print("✅ 麻糬串接 Patch 已載入：每日物件 API / LINE #客需 #查 #回報 #今日 / ZIP CSV")
+
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "5000") or 5000)
