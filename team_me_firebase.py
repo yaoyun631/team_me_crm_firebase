@@ -44041,6 +44041,8 @@ except Exception as _prim_error:
 # =============================================================================
 
 import io as _mashu_io
+from flask import jsonify as _mashu_jsonify
+jsonify = _mashu_jsonify
 import zipfile as _mashu_zipfile
 
 MASHU_IMPORT_TOKEN = os.environ.get("MASHU_IMPORT_TOKEN", "").strip()
@@ -44168,12 +44170,19 @@ def _mashu_check_token():
     if not MASHU_IMPORT_TOKEN:
         return False, ({"ok": False, "error": "伺服器尚未設定 MASHU_IMPORT_TOKEN 環境變數"}, 503)
     given = (request.headers.get("X-Import-Token") or "").strip()
-    if not given or not hmac.compare_digest(given, MASHU_IMPORT_TOKEN):
+    if not given or not hmac.compare_digest(given.encode("utf-8"), str(MASHU_IMPORT_TOKEN).strip().encode("utf-8")):
         return False, ({"ok": False, "error": "X-Import-Token 不正確"}, 401)
     return True, None
 
 
 def _mashu_import_view(collection_name, kind):
+    try:
+        return _mashu_import_view_inner(collection_name, kind)
+    except Exception as exc:
+        app.logger.exception("麻糬 API 匯入失敗")
+        return jsonify({"ok": False, "error": repr(exc)}), 500
+
+def _mashu_import_view_inner(collection_name, kind):
     ok, error = _mashu_check_token()
     if not ok:
         body, status = error
