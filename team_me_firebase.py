@@ -44566,4 +44566,119 @@ def _mashu_api_500(e):
         import traceback
         app.logger.exception("API 500")
         return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()[-2000:]}), 500
-    return e
+    return "Internal Server Error", 500
+
+# =============================================================================
+# 麻糬 Patch 2（2026-12-19）：首頁顯示最新更新物件＋開發列表完整資訊
+# 最外層注入，不改舊邏輯；畫面乾淨，備註收合。
+# =============================================================================
+import html as _mashu_html
+
+def _mashu_esc(v):
+    return _mashu_html.escape(str(v if v is not None else ""), quote=True)
+
+def _mashu_recent_daily_new(limit=10):
+    items = []
+    try:
+        for doc in db.collection("daily_new").order_by("updated_at", direction="DESCENDING").limit(limit).stream():
+            items.append(doc.to_dict() or {})
+    except Exception:
+        try:
+            items = [d.to_dict() or {} for d in db.collection("daily_new").stream()]
+            items.sort(key=lambda x: str(x.get("updated_at") or x.get("created_at") or ""), reverse=True)
+            items = items[:limit]
+        except Exception:
+            app.logger.exception("首頁讀取 daily_new 失敗")
+    return items
+
+def _mashu_home_section():
+    items = _mashu_recent_daily_new(10)
+    if not items:
+        return ""
+    cards = []
+    for it in items:
+        title = _mashu_esc(it.get("title") or it.get("address") or "未命名物件")
+        if it.get("url"):
+            title = '<a href="%s" target="_blank" rel="noopener">%s</a>' % (_mashu_esc(it["url"]), title)
+        meta = "｜".join(x for x in [
+            _mashu_esc(it.get("price")), _mashu_esc(it.get("actual_address") or it.get("address")),
+            _mashu_esc(it.get("source")),
+            ("更新 " + _mashu_esc(str(it.get("updated_at") or "")[:16].replace("T", " "))) if it.get("updated_at") else "",
+        ] if x)
+        cards.append('<div style="border:1px solid #fed7aa;border-radius:10px;padding:10px 14px;margin:8px 0;background:#fff;">'
+                     '<div style="font-weight:600;">%s</div><div style="color:#666;font-size:14px;">%s</div></div>' % (title, meta))
+    return ('<section style="max-width:1100px;margin:16px auto;padding:0 12px;">'
+            '<h3>🆕 最新更新物件</h3><div style="color:#666;font-size:14px;">%s</div>%s'
+            '<p><a href="/properties/daily-new">看全部每日新物件 →</a></p></section>'
+            % (_mashu_esc(_mashu_last_import_text()), "".join(cards)))
+
+_MASHU_DEV_FIELDS = [
+    ("title", "標題"), ("name", "屋主"), ("owner", "屋主"), ("phone", "電話"),
+    ("address", "地址"), ("actual_address", "實際地址"), ("registered_address", "戶籍地址"),
+    ("price", "價格"), ("ping", "坪數"), ("layout", "格局"), ("property_type", "類型"),
+    ("company_taken", "公司是否承接"), ("source", "來源"), ("date", "日期"),
+    ("current_stage", "狀態"), ("stage", "狀態"), ("next_action", "下一步"),
+    ("obj_no", "物件編號"), ("area", "區域"), ("created_at", "建立時間"), ("updated_at", "更新時間"),
+]
+
+def _mashu_dev_section():
+    try:
+        items = [doc_to_dict(d) for d in db.collection("developments").stream()]
+        try:
+            items = _backend_visible_items(items)
+        except Exception:
+            pass
+    except Exception:
+        app.logger.exception("開發列表讀取失敗")
+        return ""
+    items.sort(key=lambda x: str(x.get("updated_at") or x.get("created_at") or ""), reverse=True)
+    blocks = []
+    for it in items:
+        title = _mashu_esc(it.get("title") or it.get("name") or it.get("address") or "未命名開發")
+        if it.get("url"):
+            title = '<a href="%s" target="_blank" rel="noopener">%s</a>' % (_mashu_esc(it["url"]), title)
+        seen, rows = set(), []
+        for key, label in _MASHU_DEV_FIELDS:
+            val = it.get(key)
+            if val in (None, "") or label in seen:
+                continue
+            seen.add(label)
+            rows.append("<tr><td style='white-space:nowrap;color:#666;'>%s</td><td>%s</td></tr>" % (label, _mashu_esc(val)))
+        if it.get("url"):
+            rows.append("<tr><td style='color:#666;'>刊登連結</td><td><a href='%s' target='_blank' rel='noopener'>開啟刊登</a></td></tr>" % _mashu_esc(it["url"]))
+        note = it.get("note") or it.get("備註") or ""
+        note_html = ("<details><summary>備註</summary><div>%s</div></details>" % _mashu_esc(note)) if note else ""
+        blocks.append('<div style="border:1px solid #e5e7eb;border-radius:10px;padding:10px 14px;margin:8px 0;background:#fff;">'
+                      '<div style="font-weight:600;">%s</div><table style="font-size:14px;">%s</table>%s</div>'
+                      % (title, "".join(rows), note_html))
+    return ('<section style="max-width:1100px;margin:16px auto;padding:0 12px;">'
+            '<h3>開發物件完整資訊（共 %d 筆）</h3>%s</section>' % (len(items), "".join(blocks)))
+
+def _mashu_inject(result, section_html):
+    if not section_html:
+        return result
+    try:
+        body = result.get_data(as_text=True) if hasattr(result, "get_data") else str(result)
+        if "</body>" in body and "最新更新物件" not in body and "開發物件完整資訊" not in body:
+            body = body.replace("</body>", section_html + "</body>", 1)
+            if hasattr(result, "set_data"):
+                result.set_data(body.encode("utf-8"))
+                return result
+            return body
+    except Exception:
+        app.logger.exception("麻糬首頁/開發注入失敗")
+    return result
+
+_MASHU_PREV_INDEX = app.view_functions.get("index")
+if _MASHU_PREV_INDEX is not None:
+    def _mashu_index():
+        return _mashu_inject(_MASHU_PREV_INDEX(), _mashu_home_section() if session.get("user_id") else "")
+    app.view_functions["index"] = _mashu_index
+
+_MASHU_PREV_DEVELOPMENTS = app.view_functions.get("developments")
+if _MASHU_PREV_DEVELOPMENTS is not None:
+    def _mashu_developments():
+        return _mashu_inject(_MASHU_PREV_DEVELOPMENTS(), _mashu_dev_section() if session.get("user_id") else "")
+    app.view_functions["developments"] = _mashu_developments
+
+print("✅ 麻糬 Patch 2 已載入：首頁最新更新物件＋開發列表完整資訊")
